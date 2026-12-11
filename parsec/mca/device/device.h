@@ -286,6 +286,17 @@ int  parsec_device_data_copy_try_pin_reader(parsec_data_copy_t *copy);
  */
 parsec_data_copy_t *parsec_device_data_copy_pin_value(parsec_data_copy_t *copy);
 
+/**
+ * Read @p bytes bytes of the memory of a copy that sits on any device, host or
+ * accelerator, into the host buffer @p host_dst. The caller holds a pin on the
+ * copy, taken with parsec_device_data_copy_pin_reader(). Meant for the readers
+ * that are not tasks and cannot be handed a pointer into device memory.
+ *
+ * Returns PARSEC_SUCCESS, or an error when the copy has no memory or when the
+ * device cannot be read from outside its tasks.
+ */
+int  parsec_device_data_copy_read_to_host(parsec_data_copy_t *copy, void *host_dst, size_t bytes);
+
 #if defined(PARSEC_DEBUG) || defined(PARSEC_DEBUG_NOISIER)
 /** Debug: make the Nth accelerator kernel submission decline the device. */
 extern int parsec_device_inject_disable;

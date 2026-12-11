@@ -2367,12 +2367,10 @@ parsec_data_copy_t *parsec_device_data_copy_pin_value(parsec_data_copy_t *copy)
      * the memory of a device only when it has been told it may. The host
      * mirror is always a candidate, and is the copy a device writes back to,
      * so it comes first for being both the likeliest and the cheapest to read.
+     * The communication engine of a process on its own reads memory the same
+     * way, and says which kinds of it it reaches in the same place.
      */
-#if defined(DISTRIBUTED)
     uint8_t readable_types = parsec_comm_buffer_device_types;
-#else
-    uint8_t readable_types = PARSEC_DEV_ANY_TYPE;
-#endif  /* defined(DISTRIBUTED) */
 
     /* A removed device leaves a NULL slot, and get() returns NULL for it. */
     parsec_device_module_t *copy_device = parsec_mca_device_get(copy->device_index);
@@ -2397,6 +2395,32 @@ parsec_data_copy_t *parsec_device_data_copy_pin_value(parsec_data_copy_t *copy)
         parsec_device_data_copy_unpin_reader(candidate);
     }
     return NULL;
+}
+
+/**
+ * @brief Read the memory of a copy into a host buffer, wherever the copy lives.
+ *
+ * The caller holds a pin on the copy (see parsec_device_data_copy_pin_reader()),
+ * which keeps the device from reclaiming the memory for as long as it reads.
+ * The read does not go through any stream of the device, so it can be done
+ * from any thread: it is meant for the readers that are not tasks, and that
+ * cannot take a pointer into device memory.
+ *
+ * @return PARSEC_SUCCESS, or an error if the copy has no memory to read, or the
+ *         device of the copy cannot be read from outside its tasks.
+ */
+int parsec_device_data_copy_read_to_host(parsec_data_copy_t *copy, void *host_dst, size_t bytes)
+{
+    parsec_device_module_t *device = parsec_mca_device_get(copy->device_index);
+
+    if( NULL == copy->device_private ) return PARSEC_ERR_NOT_FOUND;
+    if( (NULL == device) || !PARSEC_DEV_IS_GPU(device->type) ) {
+        memcpy(host_dst, copy->device_private, bytes);
+        return PARSEC_SUCCESS;
+    }
+    if( NULL == ((parsec_device_gpu_module_t*)device)->memcpy_sync ) return PARSEC_ERR_NOT_SUPPORTED;
+    return ((parsec_device_gpu_module_t*)device)->memcpy_sync((parsec_device_gpu_module_t*)device,
+                                                              host_dst, copy->device_private, bytes);
 }
 
 /**

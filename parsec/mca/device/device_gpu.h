@@ -282,6 +282,19 @@ typedef int (*parsec_device_memcpy_async_fn_t)(struct parsec_device_gpu_module_s
                                                    void *dest, void *source, size_t bytes, parsec_device_transfer_direction_t direction);
 
 /**
+ * @brief Copies @p bytes bytes from @p device_src, in the memory of @p gpu, to the host
+ *    buffer @p host_dst, and returns once they have arrived. It is not scheduled on
+ *    any stream of the device: it can be called from any thread, to read memory
+ *    that a task is not using, and a backend that cannot do that leaves it NULL.
+ *
+ * @details typically maps to cudaMemcpy or equivalent
+ *
+ * @return PARSEC_SUCCESS or a PARSEC error
+ */
+typedef int (*parsec_device_memcpy_sync_fn_t)(struct parsec_device_gpu_module_s *gpu,
+                                              void *host_dst, const void *device_src, size_t bytes);
+
+/**
  * @brief Schedules the asynchronous copy of @p nb_items entries onto the GPU stream
  *    of @p gpu_stream, as a single (ideally batched) operation. @p dsts, @p srcs,
  *    @p sizes, and @p directions are parallel arrays of length @p nb_items:
@@ -373,6 +386,7 @@ struct parsec_device_gpu_module_s {
     /* This set of base functions is used by the GPU devices to implement their Device Management Functions */
     parsec_device_set_device_fn_t       set_device;
     parsec_device_memcpy_async_fn_t     memcpy_async;
+    parsec_device_memcpy_sync_fn_t      memcpy_sync;  /**< optional, NULL if the backend cannot read its memory from any thread */
     parsec_device_memcpy_multi_async_fn_t memcpy_multi_async;
     parsec_device_event_query_fn_t      event_query;
     parsec_device_event_record_fn_t     event_record;

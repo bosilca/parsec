@@ -825,9 +825,9 @@ reshape_copy_allocate(parsec_dep_type_description_t* data)
      * reclaimed. */
     if( pinned ) parsec_device_data_copy_unpin_reader(dc);
 
-    parsec_data_start_transfer_ownership_to_copy(dc->original,
-                                                 0,
-                                                 PARSEC_FLOW_ACCESS_RW);
+    /* The copy is the valid one from the start, so that a consumer that runs
+     * on an accelerator stages it in from the host once it is published. */
+    parsec_data_transfer_ownership_to_copy(dc->original, 0, PARSEC_FLOW_ACCESS_WRITE);
     return dc;
 }
 
@@ -906,9 +906,10 @@ void parsec_local_reshape_cb(parsec_base_future_t *future, ... )
                              es->th_id, dt->data, type_id_src,
                              reshape_data, type_id_dst, task_string, future);
 
-        parsec_ce.reshape(&parsec_ce, es,
-                          reshape_data, dt->local->dst_displ, dt->local->dst_datatype, dt->local->dst_count,
-                          dt->data, dt->local->src_displ, dt->local->src_datatype, dt->local->src_count);
+        if( 0 != parsec_reshape_copy(es, reshape_data, dt->data, dt->local) ) {
+            parsec_fatal("Data reshaping failed: the source and destination layouts do not hold the same data,"
+                         " or the data cannot be read");
+        }
 
         parsec_future_set(future, reshape_data);
 
@@ -2033,40 +2034,23 @@ static int remote_dep_nothread_memcpy(parsec_execution_stream_t* es,
                          (char*)PARSEC_DATA_COPY_GET_PTR(cmd->memcpy.destination) + cmd->memcpy.layout.dst_displ, cmd->memcpy.layout.dst_datatype,
                          cmd->memcpy.layout.dst_count);
 
-    /* Both copies are read and written directly here, so hold them for the
-     * duration rather than for the lifetime of the command. The source is read
-     * for the value it holds, so the host mirror stands in for a copy whose
-     * memory the device took back; the destination is where the result has to
-     * land, and nothing can stand in for that.
-     */
-    parsec_data_copy_t *source = parsec_device_data_copy_pin_value(cmd->memcpy.source);
+    /* The destination is written directly here, so hold it for the duration
+     * rather than for the lifetime of the command. Every destination handed
+     * here is a host copy, and pinning one waits rather than refuses. A device
+     * copy would need to be held differently, its memory being free to go away
+     * under the write. The source is held and read by the reshape, which finds
+     * the copy that holds its value where the engine can read it. */
     int pinned_dst = parsec_device_data_copy_pin_reader(cmd->memcpy.destination);
-    int pinned_src = (NULL != source);
-
-    /* Every destination handed here is a host copy, and pinning one waits
-     * rather than refuses. A device copy would need to be held differently,
-     * its memory being free to go away under the write. */
     assert(pinned_dst);
 
-    if( !pinned_src ) {
-        parsec_fatal("Data copy %p holds version %u of data %p, which is no longer readable "
-                     "on any device: the local copy has nothing to read.",
+    int rc = parsec_reshape_copy(es, cmd->memcpy.destination, cmd->memcpy.source, &cmd->memcpy.layout);
+    if( 0 != rc ) {
+        parsec_fatal("Data copy %p holds version %u of data %p, which could not be read to be copied: "
+                     "the layouts do not hold the same data, or no device holds the value where it can be read.",
                      cmd->memcpy.source, cmd->memcpy.source->version, cmd->memcpy.source->original);
-        source = cmd->memcpy.source;
-    } else if( source != cmd->memcpy.source ) {
-        PARSEC_DATA_COPY_RETAIN(source);
-        parsec_dep_description_retarget(&cmd->memcpy.layout, cmd->memcpy.source, source);
     }
-
-    int rc = parsec_ce.reshape(&parsec_ce, es,
-                               cmd->memcpy.destination, cmd->memcpy.layout.dst_displ, cmd->memcpy.layout.dst_datatype, cmd->memcpy.layout.dst_count,
-                               source, cmd->memcpy.layout.src_displ, cmd->memcpy.layout.src_datatype, cmd->memcpy.layout.src_count);
 
     if( pinned_dst ) parsec_device_data_copy_unpin_reader(cmd->memcpy.destination);
-    if( pinned_src ) {
-        parsec_device_data_copy_unpin_reader(source);
-        if( source != cmd->memcpy.source ) PARSEC_DATA_COPY_RELEASE(source);
-    }
 
     PARSEC_DATA_COPY_RELEASE(cmd->memcpy.source);
     remote_dep_dec_flying_messages(item->cmd.memcpy.taskpool);

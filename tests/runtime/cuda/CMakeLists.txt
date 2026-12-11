@@ -77,6 +77,12 @@ if(PARSEC_HAVE_CUDA)
   target_include_directories(gpu_body_error PRIVATE $<$<NOT:${PARSEC_BUILD_INPLACE}>:${CMAKE_CURRENT_SOURCE_DIR}>)
   target_ptg_sources(gpu_body_error PRIVATE "gpu_body_error.jdf")
 
+  # A reshape of data that sits on an accelerator
+  parsec_addtest_executable(C gpu_reshape)
+  target_include_directories(gpu_reshape PRIVATE $<$<NOT:${PARSEC_BUILD_INPLACE}>:${CMAKE_CURRENT_SOURCE_DIR}>)
+  target_ptg_sources(gpu_reshape PRIVATE "gpu_reshape.jdf")
+  target_link_libraries(gpu_reshape PRIVATE tests_runtime_common)
+
   # Testing for communications to and from GPU
   parsec_addtest_executable(C cuda_rtt SOURCES rtt_main.c)
   target_include_directories(cuda_rtt PRIVATE $<$<NOT:${PARSEC_BUILD_INPLACE}>:${CMAKE_CURRENT_SOURCE_DIR}>)

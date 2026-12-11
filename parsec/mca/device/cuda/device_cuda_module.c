@@ -349,6 +349,17 @@ static int parsec_cuda_memcpy_async(struct parsec_device_gpu_module_s *gpu, stru
     return PARSEC_SUCCESS;
 }
 
+static int parsec_cuda_memcpy_sync(struct parsec_device_gpu_module_s *gpu,
+                                   void *host_dst, const void *device_src, size_t bytes)
+{
+    cudaError_t status;
+
+    (void)gpu;  /* unified addressing: the pointer says which device holds it */
+    status = cudaMemcpy( host_dst, device_src, bytes, cudaMemcpyDeviceToHost );
+    PARSEC_CUDA_CHECK_ERROR( "cudaMemcpy", status, {return PARSEC_ERROR;} );
+    return PARSEC_SUCCESS;
+}
+
 #if CUDART_VERSION >= 12080
 /**
  * @brief Native implementation of parsec_device_memcpy_multi_async_fn_t using
@@ -647,6 +658,7 @@ parsec_cuda_module_init( int dev_id, parsec_device_module_t** module )
     device->all_devices_attached = parsec_cuda_all_devices_attached;
     gpu_device->set_device       = parsec_cuda_set_device;
     gpu_device->memcpy_async     = parsec_cuda_memcpy_async;
+    gpu_device->memcpy_sync      = parsec_cuda_memcpy_sync;
 #if CUDART_VERSION >= 12080
     gpu_device->memcpy_multi_async = parsec_cuda_memcpy_multi_async;
 #else

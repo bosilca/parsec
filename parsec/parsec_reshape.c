@@ -20,6 +20,92 @@
 #define PARSEC_UNFULFILLED_RESHAPE_PROMISE 0
 #define PARSEC_FULFILLED_RESHAPE_PROMISE   1
 
+/**
+ * Describe a transfer against the copy that stands in for the one it was
+ * described for (see parsec_device_data_copy_pin_value()).
+ */
+void parsec_dep_description_retarget(struct parsec_dep_type_description_s *desc,
+                                     const parsec_data_copy_t *from,
+                                     const parsec_data_copy_t *to)
+{
+    /* Two copies of the same data hold the same value, which is what makes one
+     * readable in place of the other, but the DSL is free to give them
+     * different shapes. What to send was described against the copy we asked
+     * for, so it only carries over to the one we got while the two agree on a
+     * layout; otherwise the substitute has to be described by its own. */
+    if( PARSEC_SUCCESS == parsec_type_match(from->dtt, to->dtt) ) return;
+    desc->src_datatype = to->dtt;
+    desc->src_count    = 1;
+    desc->src_displ    = 0;
+}
+
+/**
+ * Move the data of @p src to @p dst through the layouts of @p layout, with the
+ * communication engine, wherever the source sits.
+ *
+ * The engine moves bytes between memory it can reach, and does not reach the
+ * memory of every device. The source is therefore read from the first copy of
+ * its data that holds its value and that the engine can read, the host mirror
+ * when the device holds it in memory the engine cannot. When no such copy holds
+ * the value (the producer was a task on a device that never wrote the value
+ * down), the bytes of the copy are read through the device into a host buffer,
+ * which stands in for the source. The destination is a host copy.
+ *
+ * @return 0 on success, -1 on failure.
+ */
+int parsec_reshape_copy(parsec_execution_stream_t *es,
+                        parsec_data_copy_t *dst,
+                        parsec_data_copy_t *src,
+                        const parsec_dep_type_description_t *layout)
+{
+    parsec_dep_type_description_t described = *layout;
+    parsec_data_copy_t *source = parsec_device_data_copy_pin_value(src);
+    int rc;
+
+    if( NULL != source ) {
+        if( source != src ) {
+            parsec_dep_description_retarget(&described, src, source);
+        }
+        rc = parsec_ce.reshape(&parsec_ce, es,
+                               dst, described.dst_displ, described.dst_datatype, described.dst_count,
+                               source, described.src_displ, described.src_datatype, described.src_count);
+        parsec_device_data_copy_unpin_reader(source);
+        return rc;
+    }
+
+    /* Nothing the engine reads holds the value: read it through the device. */
+    {
+        parsec_data_copy_t staged;
+        size_t bytes = (NULL != src->original) ? src->original->span : 0;
+        void *buffer;
+
+        if( (0 == bytes) || !parsec_device_data_copy_pin_reader(src) ) {
+            return -1;
+        }
+        buffer = malloc(bytes);
+        if( NULL == buffer ) {
+            parsec_device_data_copy_unpin_reader(src);
+            return -1;
+        }
+        PARSEC_DEBUG_VERBOSE(10, parsec_debug_output,
+                             "RESHAPE:\tno copy of data %p the engine can read holds version %u: read the %zu bytes of %p on device %d",
+                             (void*)src->original, src->version, bytes, (void*)src, (int)src->device_index);
+        rc = parsec_device_data_copy_read_to_host(src, buffer, bytes);
+        parsec_device_data_copy_unpin_reader(src);
+        if( PARSEC_SUCCESS != rc ) {
+            free(buffer);
+            return -1;
+        }
+        memset(&staged, 0, sizeof(staged));
+        staged.device_private = buffer;  /* the engine only reads the address */
+        rc = parsec_ce.reshape(&parsec_ce, es,
+                               dst, described.dst_displ, described.dst_datatype, described.dst_count,
+                               &staged, described.src_displ, described.src_datatype, described.src_count);
+        free(buffer);
+    }
+    return rc;
+}
+
 #if !defined(DISTRIBUTED)
 /**
  * Fulfill a reshape promise in a build without remote dependencies.
@@ -56,16 +142,14 @@ void parsec_local_reshape_cb(parsec_base_future_t *future, ... )
     if( NULL == reshape_data ) {
         parsec_fatal("Unable to allocate the copy that receives the reshaped data");
     }
-    /* The copy is written where it was allocated, then handed to the host as
-     * the one reader and writer until the future publishes it. */
-    parsec_data_start_transfer_ownership_to_copy(reshape_data->original, reshape_data->device_index,
-                                                 PARSEC_FLOW_ACCESS_WRITE);
-    parsec_data_start_transfer_ownership_to_copy(reshape_data->original, 0, PARSEC_FLOW_ACCESS_RW);
+    /* The copy is written where it was allocated, on the host. Mark it as the
+     * valid one right away: nothing reads it before the future publishes it,
+     * and a consumer that runs on an accelerator stages it in from there. */
+    parsec_data_transfer_ownership_to_copy(reshape_data->original, 0, PARSEC_FLOW_ACCESS_WRITE);
 
-    if( 0 != parsec_ce.reshape(&parsec_ce, es,
-                               reshape_data, local->dst_displ, local->dst_datatype, local->dst_count,
-                               dt->data, local->src_displ, local->src_datatype, local->src_count) ) {
-        parsec_fatal("Data reshaping failed: the source and destination layouts do not hold the same data");
+    if( 0 != parsec_reshape_copy(es, reshape_data, dt->data, local) ) {
+        parsec_fatal("Data reshaping failed: the source and destination layouts do not hold the same data,"
+                     " or the data cannot be read");
     }
     parsec_future_set(future, reshape_data);
 }
@@ -78,10 +162,9 @@ void parsec_remote_dep_memcpy(parsec_execution_stream_t* es,
 {
     (void)tp;
     assert( dst );
-    if( 0 != parsec_ce.reshape(&parsec_ce, es,
-                               dst, data->local.dst_displ, data->local.dst_datatype, data->local.dst_count,
-                               src, data->local.src_displ, data->local.src_datatype, data->local.src_count) ) {
-        parsec_fatal("Writing back through a datatype failed: the source and destination layouts do not hold the same data");
+    if( 0 != parsec_reshape_copy(es, dst, src, &data->local) ) {
+        parsec_fatal("Writing back through a datatype failed: the source and destination layouts do not hold the same data,"
+                     " or the data cannot be read");
     }
 }
 #endif  /* !defined(DISTRIBUTED) */
