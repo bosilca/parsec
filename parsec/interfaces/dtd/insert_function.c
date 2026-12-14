@@ -70,8 +70,12 @@ int parsec_dtd_debug_output;
 static int parsec_dtd_debug_verbose = -1;
 
 static int parsec_dtd_profile_verbose = 0;
+/* Whether the owner of a tile receives a new version straight into the memory
+ * of the matrix (see parsec_dtd_recv_inplace_target) */
+static int parsec_dtd_recv_inplace = 1;
 
-static parsec_dc_key_t parsec_dtd_dc_id = 0;
+/* Taskpools can be created by several threads at once (e.g. from a task) */
+static volatile int64_t parsec_dtd_dc_id = 0;
 int32_t __parsec_dtd_is_initialized = 0; /**< Indicates init of dtd environment is completed */
 
 int parsec_dtd_window_size             = 8000;   /**< Default window size */
@@ -247,17 +251,26 @@ parsec_dtd_copy_is_readable(const parsec_data_copy_t *copy)
  * successor counts as a reader of the tile. The memory is not kept: a
  * placeholder is refilled by its consumers, or replaced by the host mirror.
  *
+ * The parent may not have worked on the data of the tile at all: a task whose
+ * input was received from another rank works in place on the copy the engine
+ * created for it, which belongs to no data of the tile. Its output is then the
+ * latest version, and what the data of the tile holds is older than the one
+ * the parent was handed. @p parent_out is the output of the parent: if it is
+ * not a copy of the data of the tile it is returned by the callers' fallback,
+ * and the data is not read.
+ *
  * @return the copy, to be given back with parsec_dtd_release_data_copy(); NULL
  *         if there is none to read, and the callers fall back on the parent's
  *         data_out, which nobody has kept.
  */
 static parsec_data_copy_t *
-parsec_dtd_tile_retain_latest_copy(parsec_dtd_tile_t *tile)
+parsec_dtd_tile_retain_latest_copy(parsec_dtd_tile_t *tile, const parsec_data_copy_t *parent_out)
 {
     parsec_data_t *data = ((NULL != tile) && (NULL != tile->data_copy)) ? tile->data_copy->original : NULL;
     parsec_data_copy_t *latest = NULL;
 
     if( NULL == data ) return NULL;
+    if( (NULL != parent_out) && (parent_out->original != data) ) return NULL;
 
     parsec_atomic_lock(&data->lock);
     for( uint32_t device = 0; device < parsec_nb_devices; device++ ) {
@@ -435,7 +448,8 @@ parsec_dtd_activate_remote_successor(parsec_execution_stream_t *es,
     parsec_dtd_deferred_activation_t *deferred;
     /* The producer completed: read the value from the data. The host copy goes
      * first, as the communication engine reads it without a write-back. */
-    parsec_data_copy_t *latest = parsec_dtd_tile_retain_latest_copy(FLOW_OF(parent_task, parent_flow_index)->tile);
+    parsec_data_copy_t *latest = parsec_dtd_tile_retain_latest_copy(FLOW_OF(parent_task, parent_flow_index)->tile,
+                                                                    parent_task->super.data[parent_flow_index].data_out);
     parsec_data_copy_t *copy = (NULL != latest) ? latest : parent_task->super.data[parent_flow_index].data_out;
 
     /* To make sure we do not release any remote data held by this task */
@@ -969,6 +983,12 @@ parsec_dtd_register_mca_params(void)
     (void)parsec_mca_param_reg_int_name("dtd", "profile_verbose",
                                         "This param turns events that profiles task insertion and other dtd overheads",
                                         false, false, parsec_dtd_profile_verbose, &parsec_dtd_profile_verbose);
+
+    (void)parsec_mca_param_reg_int_name("dtd", "recv_inplace",
+                                        "The owner of a tile receives a new version of it straight into the memory of "
+                                        "the data collection when nothing reads that memory, instead of into a new "
+                                        "copy (0 disables)",
+                                        false, false, parsec_dtd_recv_inplace, &parsec_dtd_recv_inplace);
 }
 
 static void
@@ -1816,7 +1836,7 @@ dtd_data_collection_init(parsec_data_collection_t *dc, int tile_hash_size)
                            dtd_hash_table_bits(tile_hash_size),
                            DTD_key_fns,
                            dc->tile_h_table);
-    parsec_dc_register_id(dc, parsec_dtd_dc_id++);
+    parsec_dc_register_id(dc, (parsec_dc_key_t)parsec_atomic_fetch_inc_int64(&parsec_dtd_dc_id));
 }
 
 void
@@ -2100,6 +2120,116 @@ parsec_dtd_startup(parsec_context_t *context,
             }
     }
     (void)pready_list;
+}
+
+/**
+ * Whether a datatype is a contiguous run of bytes, and how long.
+ */
+static int
+parsec_dtd_dtt_contiguous_size(parsec_datatype_t dtt, int *size)
+{
+    ptrdiff_t lb = 0, extent = 0;
+
+    *size = 0;
+    if( (PARSEC_DATATYPE_NULL == dtt) || (PARSEC_DATATYPE_PACKED == dtt) ) return 0;
+    if( (PARSEC_SUCCESS != parsec_type_extent(dtt, &lb, &extent)) ||
+        (PARSEC_SUCCESS != parsec_type_size(dtt, size)) ) {
+        *size = 0;
+        return 0;
+    }
+    return (0 == lb) && (*size > 0) && (extent == (ptrdiff_t)*size);
+}
+
+/**
+ * Where the owner of a tile can receive a new version of it: in the memory of
+ * the data collection.
+ *
+ * The version of a tile that comes back to its owner is received into a copy of
+ * its own and, as nothing links that copy to the data collection, the memory of
+ * the matrix is only brought up to date at the flush. When nothing reads that
+ * memory the version can land in it, which is what this decides.
+ *
+ * The producer of the version, the task the activation is for, is known here
+ * (the receive does not start before it has been inserted), and so is its tile.
+ * The matrix memory is used if all of these hold:
+ *  - this rank owns the tile and its data has only the host copy, which is not
+ *    a copy that is still to be filled on demand;
+ *  - the version is newer than what that copy holds, so a late arrival of an
+ *    older version cannot overwrite a newer one;
+ *  - the receive describes the layout of the copy: the datatype is the one of
+ *    the copy, or both are a plain run of bytes of the same size;
+ *  - nothing reads the copy: not a task, not a message, nor a reader DTD keeps
+ *    for the writer that follows it. The reader taken on the copy for the
+ *    receive stays until the message is done, so no other receive, task or
+ *    device can take it in the meantime, and gives it back as for any copy
+ *    received.
+ * Any of them failing makes the caller receive into a new copy, as always.
+ *
+ * @param[in]  dtd_tp the taskpool the activation is for
+ * @param[in]  key the key of the producer: its task id and the bit of the flow
+ * @param[in]  flow_index the flow of the producer the activation is for
+ * @param[in]  type the receive, as declared by the successors
+ * @param[in]  wire the receive actually unpacked when it differs from type, or NULL
+ * @param[in]  version the version the sender holds, or REMOTE_DEP_VERSION_UNKNOWN
+ * @param[out] pinned set to 1 when the copy returned holds the reader taken for the receive
+ * @return the copy to receive into, with a reference for the caller, or NULL
+ */
+parsec_data_copy_t *
+parsec_dtd_recv_inplace_target(parsec_dtd_taskpool_t *dtd_tp, uint64_t key, int flow_index,
+                               const parsec_dep_type_description_t *type,
+                               const parsec_dep_type_description_t *wire,
+                               uint32_t version, int *pinned)
+{
+    parsec_dtd_task_t *producer;
+    parsec_dtd_tile_t *tile = NULL;
+    parsec_data_copy_t *host;
+    parsec_data_t *data;
+    parsec_key_handle_t kh;
+    int recv_size, host_size;
+
+    *pinned = 0;
+    if( !parsec_dtd_recv_inplace || (REMOTE_DEP_VERSION_UNKNOWN == version) || (NULL == type) ) return NULL;
+    if( (NULL == type->arena) || (1 != type->dst_count) || (0 != type->dst_displ) ) return NULL;
+    if( (NULL != wire) && ((wire->dst_datatype != type->dst_datatype) ||
+                           (wire->dst_count != type->dst_count) ||
+                           (wire->dst_displ != type->dst_displ)) ) return NULL;
+
+    parsec_hash_table_lock_bucket_handle(dtd_tp->task_hash_table, (parsec_key_t)key, &kh);
+    producer = (parsec_dtd_task_t *)parsec_dtd_find_task(dtd_tp, key);
+    if( (NULL != producer) && (flow_index < producer->super.task_class->nb_flows) )
+        tile = (FLOW_OF(producer, flow_index))->tile;
+    parsec_hash_table_unlock_bucket_handle(dtd_tp->task_hash_table, &kh);
+
+    /* The tile outlives this receive: the producer is only known here because a
+     * local task is waiting for its output, and that task holds the tile until it
+     * is done, which it cannot be before this data is. A flush that was inserted
+     * since only dropped the reference of the owner. */
+    if( (NULL == tile) || (tile->rank != (int)dtd_tp->super.context->my_rank) ) return NULL;
+
+    host = tile->data_copy;
+    if( (NULL == host) || (PARSEC_DATA_CREATE_ON_DEMAND == host->device_private) ||
+        (NULL == host->device_private) || (0 != host->device_index) ) return NULL;
+    data = host->original;
+    if( (NULL == data) || (data->device_copies[0] != host) || (1 != data->nb_copies) ) return NULL;
+    if( version <= host->version ) return NULL;
+
+    /* The layout of the copy: same datatype, or a plain run of the same size */
+    if( type->dst_datatype != host->dtt ) {
+        if( !parsec_dtd_dtt_contiguous_size(type->dst_datatype, &recv_size) ||
+            !parsec_dtd_dtt_contiguous_size(host->dtt, &host_size) ||
+            (recv_size != host_size) ) return NULL;
+    }
+
+    if( (parsec_dtd_tile_reader_count(tile) > 0) || !parsec_device_host_copy_take_reader(host) ) return NULL;
+    if( parsec_dtd_data_copy_reader_count(host) != 1 ) {
+        parsec_device_data_copy_unpin_reader(host);
+        return NULL;
+    }
+    /* The reader above is now ours: a task that wants to write the copy waits for it */
+    PARSEC_DATA_COPY_RETAIN(host);
+    parsec_data_start_transfer_ownership_to_copy(data, 0, PARSEC_FLOW_ACCESS_WRITE);
+    *pinned = 1;
+    return host;
 }
 
 static inline int
@@ -2644,6 +2774,18 @@ output_data_of_dtd_task(parsec_execution_stream_t *es,
              * transient, and the successors of a reader get what the reader got. */
             current_task->super.data[current_dep].data_out = current_task->super.data[current_dep].data_in;
         }
+        /* A task that stayed on the host and wrote the data made a new version of
+         * it, which is what the next task, here or on another rank, is handed. The
+         * ones that ran on a device left the copy they worked on with the version
+         * the device gave it. */
+        parsec_dtd_flow_info_t *flow = FLOW_OF(current_task, current_dep);
+        parsec_data_copy_t *written = current_task->super.data[current_dep].data_out;
+        if( (NULL != written) && (written == current_task->super.data[current_dep].data_in) &&
+            (0 == written->device_index) &&
+            ((PARSEC_INOUT == (flow->op_type & PARSEC_GET_OP_TYPE)) ||
+             (PARSEC_OUTPUT == (flow->op_type & PARSEC_GET_OP_TYPE))) ) {
+            written->version++;
+        }
     }
 
     return PARSEC_HOOK_RETURN_DONE;
@@ -2948,7 +3090,6 @@ static parsec_hook_return_t parsec_dtd_cpu_task_submit(parsec_execution_stream_t
         }
         if(  PARSEC_INOUT == (flow->op_type & PARSEC_GET_OP_TYPE) ||
              PARSEC_OUTPUT == (flow->op_type & PARSEC_GET_OP_TYPE)) {
-            this_task->data[i].data_in->version++;
             int8_t data_owner_dev = this_task->data[i].data_in->original->owner_device;
             assert(data_owner_dev < parsec_mca_device_enabled());
             if( data_owner_dev >= 0 && parsec_mca_device_is_gpu(data_owner_dev) ) {
@@ -3839,7 +3980,8 @@ parsec_insert_dtd_task(parsec_task_t *__this_task)
                              * is what the engine received. */
                             parsec_data_copy_t *latest = NULL;
                             if( parsec_dtd_task_is_local(parent_task) ) {
-                                latest = parsec_dtd_tile_retain_latest_copy(tile);
+                                latest = parsec_dtd_tile_retain_latest_copy(tile,
+                                             parent_task->super.data[(PARENT_OF(this_task, flow_index))->flow_index].data_out);
                             }
                             parsec_dtd_activate_successor_of_completed(es, parent_task, action_mask, latest);
                             if( NULL != latest ) {
