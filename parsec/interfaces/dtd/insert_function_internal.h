@@ -171,9 +171,16 @@ typedef struct dtd_hash_table_pointer_item_s {
 /*
  * A DTD dependency edge only needs to identify the peer task flow. The access
  * mode remains owned by that flow's parsec_dtd_flow_info_t.
+ *
+ * The edge also says whether the peer is a remote task, because a remote task
+ * is only kept alive for as long as its rank is of any use to this one: the
+ * next writer of the tile lets go of it, whatever points to it. Whoever
+ * follows an edge to find out if it leads to a remote task must ask the edge,
+ * not the task, which may be gone by then.
  */
 typedef struct parsec_dtd_dep_info_s {
     uint8_t            flow_index;
+    uint8_t            remote;      /**< the task of the edge is a remote task (set along with it) */
     parsec_dtd_task_t *task;
 } parsec_dtd_dep_info_t;
 

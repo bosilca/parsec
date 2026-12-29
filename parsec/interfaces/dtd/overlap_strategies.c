@@ -354,21 +354,44 @@ parsec_dtd_ordering_correctly( parsec_execution_stream_t *es,
                     nextinline = (DESC_OF(current_desc, desc_flow_index))->task;
                     if( NULL != nextinline ) {
                         parsec_atomic_rmb();
+                        const int next_is_remote = (DESC_OF(current_desc, desc_flow_index))->remote;
                         desc_flow_index =  (DESC_OF(current_desc, desc_flow_index))->flow_index;
-                        desc_op_type    = (FLOW_OF(nextinline, desc_flow_index)->op_type & PARSEC_GET_OP_TYPE);
-                        get_out = 0;  /* We have a successor, keep going */
-                        if( nextinline == current_desc ) {
-                            /* We have same descendant using same data in multiple flows
-                             * So we activate the successor once and skip the other times
-                             */
-                            if( releasing && parsec_dtd_task_is_remote(current_desc) ) {
-                                /* releasing remote read task that is in the chain */
-                                parsec_dtd_remote_task_release( current_desc );
-                            }
-                            continue;
-                        } else {
-                            if(action_mask & PARSEC_ACTION_RELEASE_LOCAL_DEPS)
+                        if( next_is_remote && parsec_dtd_task_is_remote(current_task) ) {
+                            /* The data comes from a remote task, and the readers it feeds
+                             * here are followed by a remote task that writes the tile: there
+                             * is nothing to activate in it, so end the chain without looking
+                             * at it. It may not be there to be looked at: a remote task is
+                             * kept as long as it is the last writer of its tile, and not
+                             * for the readers that are yet to be fed through it. The data
+                             * this chain is walked for can arrive well after the next writer
+                             * was inserted, and the task is then gone, or is already another
+                             * one, one whose insertion is not over: it has no flows yet, so
+                             * it looks like a reader, and the walk waits for its successor
+                             * (the one of a task that is not in the chain) with the tile
+                             * locked, which is what the insertion of the next task needs. */
+                            if( action_mask & PARSEC_ACTION_RELEASE_LOCAL_DEPS ) {
                                 (DESC_OF(current_desc, tmp_desc_flow_index))->task = NULL;
+                                if( !(FLOW_OF(current_task, current_dep)->flags & SUCCESSOR_ITERATED) ) {
+                                    FLOW_OF(current_task, current_dep)->flags |= SUCCESSOR_ITERATED;
+                                }
+                            }
+                            nextinline = NULL;  /* and get_out stays set: the chain is over */
+                        } else {
+                            desc_op_type    = (FLOW_OF(nextinline, desc_flow_index)->op_type & PARSEC_GET_OP_TYPE);
+                            get_out = 0;  /* We have a successor, keep going */
+                            if( nextinline == current_desc ) {
+                                /* We have same descendant using same data in multiple flows
+                                 * So we activate the successor once and skip the other times
+                                 */
+                                if( releasing && parsec_dtd_task_is_remote(current_desc) ) {
+                                    /* releasing remote read task that is in the chain */
+                                    parsec_dtd_remote_task_release( current_desc );
+                                }
+                                continue;
+                            } else {
+                                if(action_mask & PARSEC_ACTION_RELEASE_LOCAL_DEPS)
+                                    (DESC_OF(current_desc, tmp_desc_flow_index))->task = NULL;
+                            }
                         }
                     } else {
                         if(action_mask & PARSEC_ACTION_RELEASE_LOCAL_DEPS) {

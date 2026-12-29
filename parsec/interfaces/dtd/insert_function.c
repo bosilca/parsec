@@ -3548,6 +3548,7 @@ parsec_dtd_set_descendant(parsec_dtd_task_t *parent_task, uint8_t parent_flow_in
 
     parsec_dtd_dep_info_t *desc = DESC_OF(parent_task, parent_flow_index);
     desc->flow_index = desc_flow_index;
+    desc->remote     = parsec_dtd_task_is_remote(desc_task);
     parsec_mfence();
     desc->task = desc_task;
 
@@ -3680,6 +3681,7 @@ parsec_dtd_create_task_with_id(parsec_dtd_taskpool_t *dtd_tp, parsec_task_class_
 
         parent = &task_flow->parent;
         parent->flow_index = UINT8_MAX;
+        parent->remote = 0;
         parent->task = NULL;
 
         flow = &task_flow->flow;
@@ -3690,6 +3692,7 @@ parsec_dtd_create_task_with_id(parsec_dtd_taskpool_t *dtd_tp, parsec_task_class_
 
         desc = &task_flow->desc;
         desc->flow_index = UINT8_MAX;
+        desc->remote = 0;
         desc->task = NULL;
     }
 
